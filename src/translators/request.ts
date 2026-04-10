@@ -69,7 +69,9 @@ export function formatToolResults(messages: ChatMessage[]): string {
     .map(({ message, index }) => {
       const toolName = resolveToolName(messages, index, message.tool_call_id)
       const nameAttribute = toolName ? ` name="${toolName}"` : ''
-      const content = message.content ?? ''
+      const content = (message.content ?? '')
+        .replace(/\[TOOL_RESULT/g, '&#91;TOOL_RESULT')
+        .replace(/\[\/TOOL_RESULT\]/g, '&#91;/TOOL_RESULT&#93;')
 
       return `[TOOL_RESULT id="${message.tool_call_id ?? ''}"${nameAttribute}]
 ${content}
@@ -86,7 +88,9 @@ export function buildBotpressPayload(messages: ChatMessage[], tools?: Tool[]): s
   }
 
   if (lastMessage.role === 'tool') {
-    return formatToolResults(messages)
+    const toolDefinitions = serializeToolDefinitions(tools ?? [])
+    const toolResults = formatToolResults(messages)
+    return toolDefinitions ? `${toolDefinitions}\n\n${toolResults}` : toolResults
   }
 
   if (lastMessage.role === 'user') {

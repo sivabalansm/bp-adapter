@@ -97,6 +97,30 @@ function createTestContext(options?: { webhookId?: string }) {
   return { app, sessionStore }
 }
 
+async function collectStreamingResponse(app: ReturnType<typeof createApp>, body: Record<string, unknown>) {
+  return request(app)
+    .post('/v1/chat/completions')
+    .set('Authorization', 'Bearer test-webhook')
+    .buffer(true)
+    .parse((res, callback) => {
+      let data = ''
+      res.setEncoding('utf8')
+      res.on('data', (chunk) => {
+        data += chunk
+      })
+      res.on('end', () => callback(null, data))
+    })
+    .send(body)
+}
+
+function parseSSEPayloads(raw: string): Array<Record<string, unknown> | '[DONE]'> {
+  return raw
+    .split('\n')
+    .filter((line) => line.startsWith('data: '))
+    .map((line) => line.slice(6))
+    .map((payload) => (payload === '[DONE]' ? '[DONE]' : JSON.parse(payload) as Record<string, unknown>))
+}
+
 describe('app integration', () => {
   afterEach(() => {
     vi.clearAllMocks()
@@ -185,6 +209,39 @@ describe('app integration', () => {
         completion_tokens: 4,
         total_tokens: 6,
       })
+    } finally {
+      sessionStore.destroy()
+    }
+  })
+
+  it('stream: true without tools returns SSE text chunks and done marker', async () => {
+    const { app, sessionStore } = createTestContext()
+
+    try {
+      const response = await collectStreamingResponse(app, {
+        model: 'botpress',
+        stream: true,
+        messages: [{ role: 'user', content: 'Hello' }],
+      })
+
+      expect(response.status).toBe(200)
+      expect(response.headers['content-type']).toContain('text/event-stream')
+      expect(response.body).toContain('data: {')
+      expect(response.body).toContain('data: [DONE]')
+
+      const events = parseSSEPayloads(response.body as string)
+      const chunks = events.filter((event): event is Record<string, unknown> => event !== '[DONE]')
+      const doneEvent = events[events.length - 1]
+
+      expect(chunks.some((event) => {
+        const choices = event.choices as Array<{ delta?: { content?: string } }> | undefined
+        return choices?.[0]?.delta?.content === 'Hello from bot'
+      })).toBe(true)
+      expect(chunks.some((event) => {
+        const choices = event.choices as Array<{ finish_reason?: string | null }> | undefined
+        return choices?.[0]?.finish_reason === 'stop'
+      })).toBe(true)
+      expect(doneEvent).toBe('[DONE]')
     } finally {
       sessionStore.destroy()
     }
@@ -296,6 +353,74 @@ If you don't need to call a tool, respond normally with text.
 Hello`,
         },
       })
+    } finally {
+      sessionStore.destroy()
+    }
+  })
+
+  it('stream: true with tools emits tool_calls delta and tool_calls finish reason', async () => {
+    const { app, sessionStore } = createTestContext()
+    botResponseTexts = ['<tool_call>{"name":"bash","arguments":{"cmd":"ls"}}</tool_call>']
+
+    try {
+      const response = await collectStreamingResponse(app, {
+        model: 'botpress',
+        stream: true,
+        tools: [{ type: 'function', function: { name: 'bash' } }],
+        messages: [{ role: 'user', content: 'List files' }],
+      })
+
+      expect(response.status).toBe(200)
+      expect(response.headers['content-type']).toContain('text/event-stream')
+      expect(response.body).toContain('data: {')
+      expect(response.body).toContain('data: [DONE]')
+
+      const events = parseSSEPayloads(response.body as string)
+      const chunks = events.filter((event): event is Record<string, unknown> => event !== '[DONE]')
+
+      expect(chunks.some((event) => {
+        const choices = event.choices as Array<{ delta?: { tool_calls?: Array<{ function?: { name?: string; arguments?: string } }> } }> | undefined
+        return choices?.[0]?.delta?.tool_calls?.[0]?.function?.name === 'bash'
+          && choices?.[0]?.delta?.tool_calls?.[0]?.function?.arguments === '{"cmd":"ls"}'
+      })).toBe(true)
+      expect(chunks.some((event) => {
+        const choices = event.choices as Array<{ finish_reason?: string | null }> | undefined
+        return choices?.[0]?.finish_reason === 'tool_calls'
+      })).toBe(true)
+      expect(events[events.length - 1]).toBe('[DONE]')
+    } finally {
+      sessionStore.destroy()
+    }
+  })
+
+  it('stream: true with tools and plain text emits content chunks and stop finish reason', async () => {
+    const { app, sessionStore } = createTestContext()
+
+    try {
+      const response = await collectStreamingResponse(app, {
+        model: 'botpress',
+        stream: true,
+        tools: [{ type: 'function', function: { name: 'bash' } }],
+        messages: [{ role: 'user', content: 'Hello' }],
+      })
+
+      expect(response.status).toBe(200)
+      expect(response.headers['content-type']).toContain('text/event-stream')
+      expect(response.body).toContain('data: {')
+      expect(response.body).toContain('data: [DONE]')
+
+      const events = parseSSEPayloads(response.body as string)
+      const chunks = events.filter((event): event is Record<string, unknown> => event !== '[DONE]')
+
+      expect(chunks.some((event) => {
+        const choices = event.choices as Array<{ delta?: { content?: string; tool_calls?: unknown[] } }> | undefined
+        return choices?.[0]?.delta?.content === 'Hello from bot' && !choices?.[0]?.delta?.tool_calls
+      })).toBe(true)
+      expect(chunks.some((event) => {
+        const choices = event.choices as Array<{ finish_reason?: string | null }> | undefined
+        return choices?.[0]?.finish_reason === 'stop'
+      })).toBe(true)
+      expect(events[events.length - 1]).toBe('[DONE]')
     } finally {
       sessionStore.destroy()
     }
