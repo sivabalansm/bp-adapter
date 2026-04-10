@@ -7,6 +7,8 @@ import { BotpressService } from './services/botpress'
 type ListenerEvent = 'message_created' | 'error'
 type ListenerHandler = (payload: { isBot: boolean; userId: string; payload: { type: string; text: string } }) => void
 
+let botResponseTexts = ['Hello from bot']
+
 const {
   connectMock,
   createConversationMock,
@@ -47,6 +49,7 @@ vi.mock('@botpress/chat', () => {
 })
 
 function setupBotpressMocks(): void {
+  botResponseTexts = ['Hello from bot']
   createConversationMock.mockResolvedValue({ conversation: { id: 'conv-1' } })
   createMessageMock.mockResolvedValue({})
   listenerDisconnectMock.mockResolvedValue(undefined)
@@ -54,13 +57,15 @@ function setupBotpressMocks(): void {
   listenConversationMock.mockImplementation(async () => ({
     on: listenerOnMock.mockImplementation((event: ListenerEvent, handler: ListenerHandler) => {
       if (event === 'message_created') {
-        setTimeout(() => {
-          handler({
-            isBot: true,
-            userId: 'bot',
-            payload: { type: 'text', text: 'Hello from bot' },
-          })
-        }, 50)
+        botResponseTexts.forEach((text, index) => {
+          setTimeout(() => {
+            handler({
+              isBot: true,
+              userId: 'bot',
+              payload: { type: 'text', text },
+            })
+          }, 50 + index)
+        })
       }
     }),
     off: listenerOffMock,
@@ -260,7 +265,7 @@ describe('app integration', () => {
     }
   })
 
-  it('tools is silently ignored and returns 200', async () => {
+  it('tools are accepted and included in prompt formatting', async () => {
     const { app, sessionStore } = createTestContext()
 
     try {
@@ -275,6 +280,22 @@ describe('app integration', () => {
 
       expect(response.status).toBe(200)
       expect(response.body.object).toBe('chat.completion')
+      expect(createMessageMock).toHaveBeenCalledWith({
+        conversationId: 'conv-1',
+        payload: {
+          type: 'text',
+          text: `[AVAILABLE_TOOLS]
+${JSON.stringify([{ type: 'function' }])}
+[/AVAILABLE_TOOLS]
+
+When you need to call tools, respond ONLY with one or more tool_call blocks in this exact format, and no other text:
+<tool_call>{"name":"tool_name","arguments":{"key":"value"}}</tool_call>
+You may output multiple tool_call blocks.
+If you don't need to call a tool, respond normally with text.
+
+Hello`,
+        },
+      })
     } finally {
       sessionStore.destroy()
     }
@@ -440,7 +461,7 @@ describe('app integration', () => {
     }
   })
 
-  it('invalid message role returns 400', async () => {
+  it('tool message without tool_call_id returns 400', async () => {
     const { app, sessionStore } = createTestContext()
 
     try {
@@ -453,7 +474,107 @@ describe('app integration', () => {
         })
 
       expect(response.status).toBe(400)
-      expect(response.body.error.message).toBe("messages[0].role must be 'system', 'user', or 'assistant'")
+      expect(response.body.error.message).toBe("messages[0] with role 'tool' must have 'content' (string) and 'tool_call_id' (string)")
+    } finally {
+      sessionStore.destroy()
+    }
+  })
+
+  it('tool result messages are accepted and formatted for Botpress', async () => {
+    const { app, sessionStore } = createTestContext()
+
+    try {
+      const response = await request(app)
+        .post('/v1/chat/completions')
+        .set('Authorization', 'Bearer test-webhook')
+        .send({
+          model: 'botpress',
+          messages: [
+            { role: 'user', content: 'List files' },
+            {
+              role: 'assistant',
+              content: null,
+              tool_calls: [
+                {
+                  id: 'call_1',
+                  type: 'function',
+                  function: { name: 'bash', arguments: '{"cmd":"ls"}' },
+                },
+              ],
+            },
+            { role: 'tool', content: 'file1', tool_call_id: 'call_1' },
+          ],
+        })
+
+      expect(response.status).toBe(200)
+      expect(createMessageMock).toHaveBeenCalledWith({
+        conversationId: 'conv-1',
+        payload: {
+          type: 'text',
+          text: `[TOOL_RESULT id="call_1" name="bash"]
+file1
+[/TOOL_RESULT]`,
+        },
+      })
+    } finally {
+      sessionStore.destroy()
+    }
+  })
+
+  it('response with tool_call blocks returns proper tool_calls', async () => {
+    const { app, sessionStore } = createTestContext()
+    botResponseTexts = ['<tool_call>{"name":"bash","arguments":{"cmd":"ls"}}</tool_call>']
+
+    try {
+      const response = await request(app)
+        .post('/v1/chat/completions')
+        .set('Authorization', 'Bearer test-webhook')
+        .send({
+          model: 'botpress',
+          tools: [{ type: 'function', function: { name: 'bash' } }],
+          messages: [{ role: 'user', content: 'List files' }],
+        })
+
+      expect(response.status).toBe(200)
+      expect(response.body.choices).toHaveLength(1)
+      expect(response.body.choices[0].message).toEqual({
+        role: 'assistant',
+        content: null,
+        tool_calls: [
+          {
+            id: expect.stringMatching(/^call_/),
+            type: 'function',
+            function: { name: 'bash', arguments: '{"cmd":"ls"}' },
+          },
+        ],
+      })
+      expect(response.body.choices[0].finish_reason).toBe('tool_calls')
+    } finally {
+      sessionStore.destroy()
+    }
+  })
+
+  it('response without tool_call blocks returns normal text even with tools in request', async () => {
+    const { app, sessionStore } = createTestContext()
+
+    try {
+      const response = await request(app)
+        .post('/v1/chat/completions')
+        .set('Authorization', 'Bearer test-webhook')
+        .send({
+          model: 'botpress',
+          tools: [{ type: 'function', function: { name: 'bash' } }],
+          messages: [{ role: 'user', content: 'Hello' }],
+        })
+
+      expect(response.status).toBe(200)
+      expect(response.body.choices).toEqual([
+        {
+          index: 0,
+          message: { role: 'assistant', content: 'Hello from bot' },
+          finish_reason: 'stop',
+        },
+      ])
     } finally {
       sessionStore.destroy()
     }

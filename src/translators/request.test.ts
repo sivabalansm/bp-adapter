@@ -1,6 +1,11 @@
 import { describe, expect, it } from 'vitest'
-import { extractUserMessage } from './request'
-import type { ChatMessage } from '../types'
+import {
+  buildBotpressPayload,
+  extractUserMessage,
+  formatToolResults,
+  serializeToolDefinitions,
+} from './request'
+import type { ChatMessage, Tool } from '../types'
 
 describe('extractUserMessage', () => {
   it('returns last message content when last message is user role', () => {
@@ -52,5 +57,135 @@ describe('extractUserMessage', () => {
     ]
 
     expect(extractUserMessage(messages)).toBe('[System: Only answer with facts.]\n\nWhat is Botpress?')
+  })
+})
+
+describe('serializeToolDefinitions', () => {
+  it('serializes tools into available tools prompt block', () => {
+    const tools: Tool[] = [
+      {
+        type: 'function',
+        function: {
+          name: 'bash',
+          description: 'Run shell commands',
+          parameters: { type: 'object', properties: { cmd: { type: 'string' } } },
+        },
+      },
+    ]
+
+    expect(serializeToolDefinitions(tools)).toBe(`[AVAILABLE_TOOLS]
+${JSON.stringify(tools)}
+[/AVAILABLE_TOOLS]
+
+When you need to call tools, respond ONLY with one or more tool_call blocks in this exact format, and no other text:
+<tool_call>{"name":"tool_name","arguments":{"key":"value"}}</tool_call>
+You may output multiple tool_call blocks.
+If you don't need to call a tool, respond normally with text.`)
+  })
+
+  it('returns empty string for empty tools array', () => {
+    expect(serializeToolDefinitions([])).toBe('')
+  })
+})
+
+describe('formatToolResults', () => {
+  it('formats a single trailing tool result with resolved tool name', () => {
+    const messages: ChatMessage[] = [
+      { role: 'user', content: 'List files' },
+      {
+        role: 'assistant',
+        content: null,
+        tool_calls: [
+          {
+            id: 'call_1',
+            type: 'function',
+            function: { name: 'bash', arguments: '{"cmd":"ls"}' },
+          },
+        ],
+      },
+      { role: 'tool', content: 'file1\nfile2', tool_call_id: 'call_1' },
+    ]
+
+    expect(formatToolResults(messages)).toBe(`[TOOL_RESULT id="call_1" name="bash"]
+file1
+file2
+[/TOOL_RESULT]`)
+  })
+
+  it('formats multiple trailing tool results', () => {
+    const messages: ChatMessage[] = [
+      { role: 'user', content: 'Do work' },
+      {
+        role: 'assistant',
+        content: null,
+        tool_calls: [
+          {
+            id: 'call_1',
+            type: 'function',
+            function: { name: 'bash', arguments: '{"cmd":"ls"}' },
+          },
+          {
+            id: 'call_2',
+            type: 'function',
+            function: { name: 'fetch', arguments: '{"url":"https://example.com"}' },
+          },
+        ],
+      },
+      { role: 'tool', content: 'file1', tool_call_id: 'call_1' },
+      { role: 'tool', content: 'ok', tool_call_id: 'call_2' },
+    ]
+
+    expect(formatToolResults(messages)).toBe(`[TOOL_RESULT id="call_1" name="bash"]
+file1
+[/TOOL_RESULT]
+
+[TOOL_RESULT id="call_2" name="fetch"]
+ok
+[/TOOL_RESULT]`)
+  })
+})
+
+describe('buildBotpressPayload', () => {
+  it('builds plain user payload', () => {
+    const messages: ChatMessage[] = [
+      { role: 'system', content: 'Be brief' },
+      { role: 'user', content: 'Hello' },
+    ]
+
+    expect(buildBotpressPayload(messages)).toBe('[System: Be brief]\n\nHello')
+  })
+
+  it('builds user payload with tools block prepended', () => {
+    const tools: Tool[] = [
+      {
+        type: 'function',
+        function: { name: 'bash', description: 'Run shell commands' },
+      },
+    ]
+    const messages: ChatMessage[] = [{ role: 'user', content: 'Hello' }]
+
+    expect(buildBotpressPayload(messages, tools)).toBe(`${serializeToolDefinitions(tools)}\n\nHello`)
+  })
+
+  it('builds tool result payload from trailing tool messages', () => {
+    const messages: ChatMessage[] = [
+      { role: 'user', content: 'List files' },
+      {
+        role: 'assistant',
+        content: null,
+        tool_calls: [
+          {
+            id: 'call_1',
+            type: 'function',
+            function: { name: 'bash', arguments: '{"cmd":"ls"}' },
+          },
+        ],
+      },
+      { role: 'tool', content: 'file1', tool_call_id: 'call_1' },
+    ]
+
+    expect(buildBotpressPayload(messages)).toBe(`[TOOL_RESULT id="call_1" name="bash"]
+file1
+[/TOOL_RESULT]`)
   })
 })
