@@ -1,0 +1,548 @@
+import request from 'supertest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { createApp } from './app'
+import { SessionStore } from './session/store'
+import { BotpressService } from './services/botpress'
+
+type ListenerEvent = 'message_created' | 'error'
+type ListenerHandler = (payload: { isBot: boolean; userId: string; payload: { type: string; text: string } }) => void
+
+const {
+  connectMock,
+  createConversationMock,
+  createMessageMock,
+  listenConversationMock,
+  listenerOnMock,
+  listenerOffMock,
+  listenerDisconnectMock,
+  isApiErrorMock,
+} = vi.hoisted(() => ({
+  connectMock: vi.fn(),
+  createConversationMock: vi.fn(),
+  createMessageMock: vi.fn(),
+  listenConversationMock: vi.fn(),
+  listenerOnMock: vi.fn(),
+  listenerOffMock: vi.fn(),
+  listenerDisconnectMock: vi.fn(),
+  isApiErrorMock: vi.fn<(value: unknown) => boolean>(),
+}))
+
+vi.mock('@botpress/chat', () => {
+  class ChatHTTPError extends Error {
+    status: number
+
+    constructor(status: number, message: string) {
+      super(message)
+      this.status = status
+    }
+  }
+
+  return {
+    Client: {
+      connect: connectMock,
+    },
+    ChatHTTPError,
+    isApiError: isApiErrorMock,
+  }
+})
+
+function setupBotpressMocks(): void {
+  createConversationMock.mockResolvedValue({ conversation: { id: 'conv-1' } })
+  createMessageMock.mockResolvedValue({})
+  listenerDisconnectMock.mockResolvedValue(undefined)
+  listenerOffMock.mockReturnValue(undefined)
+  listenConversationMock.mockImplementation(async () => ({
+    on: listenerOnMock.mockImplementation((event: ListenerEvent, handler: ListenerHandler) => {
+      if (event === 'message_created') {
+        setTimeout(() => {
+          handler({
+            isBot: true,
+            userId: 'bot',
+            payload: { type: 'text', text: 'Hello from bot' },
+          })
+        }, 50)
+      }
+    }),
+    off: listenerOffMock,
+    disconnect: listenerDisconnectMock,
+  }))
+
+  connectMock.mockImplementation(async () => ({
+    user: { id: 'user-1', key: 'key-1' },
+    createConversation: createConversationMock,
+    createMessage: createMessageMock,
+    listenConversation: listenConversationMock,
+  }))
+
+  isApiErrorMock.mockReset()
+  isApiErrorMock.mockReturnValue(false)
+}
+
+function createTestContext(options?: { webhookId?: string }) {
+  const config = {
+    port: 0,
+    botpressWebhookId: options?.webhookId ?? '',
+    botpressEncryptionKey: undefined,
+    sessionTtlMs: 3_600_000,
+  }
+  const sessionStore = new SessionStore(config.sessionTtlMs)
+  const botpressService = new BotpressService(sessionStore)
+  const app = createApp({ config, sessionStore, botpressService })
+
+  return { app, sessionStore }
+}
+
+describe('app integration', () => {
+  afterEach(() => {
+    vi.clearAllMocks()
+  })
+
+  beforeEach(() => {
+    setupBotpressMocks()
+  })
+
+  it('GET /health returns 200 with ok status', async () => {
+    const { app, sessionStore } = createTestContext()
+
+    try {
+      const response = await request(app).get('/health')
+
+      expect(response.status).toBe(200)
+      expect(response.body).toEqual({ status: 'ok' })
+    } finally {
+      sessionStore.destroy()
+    }
+  })
+
+  it('GET /v1/models with auth returns 200 with models list', async () => {
+    const { app, sessionStore } = createTestContext()
+
+    try {
+      const response = await request(app)
+        .get('/v1/models')
+        .set('Authorization', 'Bearer test-webhook')
+
+      expect(response.status).toBe(200)
+      expect(response.body).toEqual({
+        object: 'list',
+        data: [
+          {
+            id: 'botpress',
+            object: 'model',
+            created: 1700000000,
+            owned_by: 'botpress',
+          },
+        ],
+      })
+    } finally {
+      sessionStore.destroy()
+    }
+  })
+
+  it('GET /v1/models without auth returns 401', async () => {
+    const { app, sessionStore } = createTestContext()
+
+    try {
+      const response = await request(app).get('/v1/models')
+
+      expect(response.status).toBe(401)
+      expect(response.body.error.type).toBe('authentication_error')
+    } finally {
+      sessionStore.destroy()
+    }
+  })
+
+  it('POST /v1/chat/completions with valid request returns OpenAI response shape', async () => {
+    const { app, sessionStore } = createTestContext()
+
+    try {
+      const response = await request(app)
+        .post('/v1/chat/completions')
+        .set('Authorization', 'Bearer test-webhook')
+        .send({
+          model: 'botpress',
+          messages: [{ role: 'user', content: 'Hello' }],
+        })
+
+      expect(response.status).toBe(200)
+      expect(response.body.id).toMatch(/^chatcmpl-[a-f0-9]{24}$/)
+      expect(response.body.object).toBe('chat.completion')
+      expect(response.body.model).toBe('botpress')
+      expect(response.body.choices).toEqual([
+        {
+          index: 0,
+          message: { role: 'assistant', content: 'Hello from bot' },
+          finish_reason: 'stop',
+        },
+      ])
+      expect(response.body.usage).toEqual({
+        prompt_tokens: 2,
+        completion_tokens: 4,
+        total_tokens: 6,
+      })
+    } finally {
+      sessionStore.destroy()
+    }
+  })
+
+  it('POST /v1/chat/completions with empty messages returns 400', async () => {
+    const { app, sessionStore } = createTestContext()
+
+    try {
+      const response = await request(app)
+        .post('/v1/chat/completions')
+        .set('Authorization', 'Bearer test-webhook')
+        .send({ model: 'botpress', messages: [] })
+
+      expect(response.status).toBe(400)
+      expect(response.body.error.message).toBe("'messages' is required and must be a non-empty array")
+    } finally {
+      sessionStore.destroy()
+    }
+  })
+
+  it('missing model returns 400', async () => {
+    const { app, sessionStore } = createTestContext()
+
+    try {
+      const response = await request(app)
+        .post('/v1/chat/completions')
+        .set('Authorization', 'Bearer test-webhook')
+        .send({ messages: [{ role: 'user', content: 'Hello' }] })
+
+      expect(response.status).toBe(400)
+      expect(response.body.error.message).toBe("'model' is required")
+    } finally {
+      sessionStore.destroy()
+    }
+  })
+
+  it('last message not user returns 400 with specific error', async () => {
+    const { app, sessionStore } = createTestContext()
+
+    try {
+      const response = await request(app)
+        .post('/v1/chat/completions')
+        .set('Authorization', 'Bearer test-webhook')
+        .send({
+          model: 'botpress',
+          messages: [
+            { role: 'user', content: 'Hello' },
+            { role: 'assistant', content: 'Hi' },
+          ],
+        })
+
+      expect(response.status).toBe(400)
+      expect(response.body.error.message).toBe('The last message must have role "user"')
+      expect(response.body.error.param).toBe('messages')
+    } finally {
+      sessionStore.destroy()
+    }
+  })
+
+  it('n: 2 returns 400', async () => {
+    const { app, sessionStore } = createTestContext()
+
+    try {
+      const response = await request(app)
+        .post('/v1/chat/completions')
+        .set('Authorization', 'Bearer test-webhook')
+        .send({
+          model: 'botpress',
+          n: 2,
+          messages: [{ role: 'user', content: 'Hello' }],
+        })
+
+      expect(response.status).toBe(400)
+      expect(response.body.error.param).toBe('n')
+    } finally {
+      sessionStore.destroy()
+    }
+  })
+
+  it('tools is silently ignored and returns 200', async () => {
+    const { app, sessionStore } = createTestContext()
+
+    try {
+      const response = await request(app)
+        .post('/v1/chat/completions')
+        .set('Authorization', 'Bearer test-webhook')
+        .send({
+          model: 'botpress',
+          tools: [{ type: 'function' }],
+          messages: [{ role: 'user', content: 'Hello' }],
+        })
+
+      expect(response.status).toBe(200)
+      expect(response.body.object).toBe('chat.completion')
+    } finally {
+      sessionStore.destroy()
+    }
+  })
+
+  it('stop array is silently ignored and returns 200', async () => {
+    const { app, sessionStore } = createTestContext()
+
+    try {
+      const response = await request(app)
+        .post('/v1/chat/completions')
+        .set('Authorization', 'Bearer test-webhook')
+        .send({
+          model: 'botpress',
+          stop: ['x'],
+          messages: [{ role: 'user', content: 'Hello' }],
+        })
+
+      expect(response.status).toBe(200)
+      expect(response.body.object).toBe('chat.completion')
+    } finally {
+      sessionStore.destroy()
+    }
+  })
+
+  it('max_tokens is silently ignored and returns 200', async () => {
+    const { app, sessionStore } = createTestContext()
+
+    try {
+      const response = await request(app)
+        .post('/v1/chat/completions')
+        .set('Authorization', 'Bearer test-webhook')
+        .send({
+          model: 'botpress',
+          max_tokens: 100,
+          messages: [{ role: 'user', content: 'Hello' }],
+        })
+
+      expect(response.status).toBe(200)
+      expect(response.body.object).toBe('chat.completion')
+    } finally {
+      sessionStore.destroy()
+    }
+  })
+
+  it('temperature is silently ignored and returns 200', async () => {
+    const { app, sessionStore } = createTestContext()
+
+    try {
+      const response = await request(app)
+        .post('/v1/chat/completions')
+        .set('Authorization', 'Bearer test-webhook')
+        .send({
+          model: 'botpress',
+          temperature: 0.7,
+          messages: [{ role: 'user', content: 'Hello' }],
+        })
+
+      expect(response.status).toBe(200)
+      expect(response.body.object).toBe('chat.completion')
+    } finally {
+      sessionStore.destroy()
+    }
+  })
+
+  it('top_p is silently ignored and returns 200', async () => {
+    const { app, sessionStore } = createTestContext()
+
+    try {
+      const response = await request(app)
+        .post('/v1/chat/completions')
+        .set('Authorization', 'Bearer test-webhook')
+        .send({
+          model: 'botpress',
+          top_p: 0.9,
+          messages: [{ role: 'user', content: 'Hello' }],
+        })
+
+      expect(response.status).toBe(200)
+      expect(response.body.object).toBe('chat.completion')
+    } finally {
+      sessionStore.destroy()
+    }
+  })
+
+  it('stream as string is treated as non-streaming and returns 200', async () => {
+    const { app, sessionStore } = createTestContext()
+
+    try {
+      const response = await request(app)
+        .post('/v1/chat/completions')
+        .set('Authorization', 'Bearer test-webhook')
+        .send({
+          model: 'botpress',
+          stream: 'true',
+          messages: [{ role: 'user', content: 'Hello' }],
+        })
+
+      expect(response.status).toBe(200)
+      expect(response.body.object).toBe('chat.completion')
+    } finally {
+      sessionStore.destroy()
+    }
+  })
+
+  it('response_format empty object is silently ignored and returns 200', async () => {
+    const { app, sessionStore } = createTestContext()
+
+    try {
+      const response = await request(app)
+        .post('/v1/chat/completions')
+        .set('Authorization', 'Bearer test-webhook')
+        .send({
+          model: 'botpress',
+          response_format: {},
+          messages: [{ role: 'user', content: 'Hello' }],
+        })
+
+      expect(response.status).toBe(200)
+      expect(response.body.object).toBe('chat.completion')
+    } finally {
+      sessionStore.destroy()
+    }
+  })
+
+  it('response_format string is silently ignored and returns 200', async () => {
+    const { app, sessionStore } = createTestContext()
+
+    try {
+      const response = await request(app)
+        .post('/v1/chat/completions')
+        .set('Authorization', 'Bearer test-webhook')
+        .send({
+          model: 'botpress',
+          response_format: 'json',
+          messages: [{ role: 'user', content: 'Hello' }],
+        })
+
+      expect(response.status).toBe(200)
+      expect(response.body.object).toBe('chat.completion')
+    } finally {
+      sessionStore.destroy()
+    }
+  })
+
+  it('response_format json_object is silently ignored and returns 200', async () => {
+    const { app, sessionStore } = createTestContext()
+
+    try {
+      const response = await request(app)
+        .post('/v1/chat/completions')
+        .set('Authorization', 'Bearer test-webhook')
+        .send({
+          model: 'botpress',
+          response_format: { type: 'json_object' },
+          messages: [{ role: 'user', content: 'Hello' }],
+        })
+
+      expect(response.status).toBe(200)
+      expect(response.body.object).toBe('chat.completion')
+    } finally {
+      sessionStore.destroy()
+    }
+  })
+
+  it('invalid message role returns 400', async () => {
+    const { app, sessionStore } = createTestContext()
+
+    try {
+      const response = await request(app)
+        .post('/v1/chat/completions')
+        .set('Authorization', 'Bearer test-webhook')
+        .send({
+          model: 'botpress',
+          messages: [{ role: 'tool', content: 'Hello' }],
+        })
+
+      expect(response.status).toBe(400)
+      expect(response.body.error.message).toBe("messages[0].role must be 'system', 'user', or 'assistant'")
+    } finally {
+      sessionStore.destroy()
+    }
+  })
+
+  it('malformed JSON body returns 400', async () => {
+    const { app, sessionStore } = createTestContext()
+
+    try {
+      const response = await request(app)
+        .post('/v1/chat/completions')
+        .set('Authorization', 'Bearer test-webhook')
+        .set('Content-Type', 'application/json')
+        .send('{"model":"botpress",')
+
+      expect(response.status).toBe(400)
+      expect(response.body.error.message).toBe('Invalid JSON in request body')
+    } finally {
+      sessionStore.destroy()
+    }
+  })
+
+  it('x-session-id header is echoed back in response', async () => {
+    const { app, sessionStore } = createTestContext()
+
+    try {
+      const response = await request(app)
+        .post('/v1/chat/completions')
+        .set('Authorization', 'Bearer test-webhook')
+        .set('x-session-id', 'session-123')
+        .send({
+          model: 'botpress',
+          messages: [{ role: 'user', content: 'Hello' }],
+        })
+
+      expect(response.status).toBe(200)
+      expect(response.headers['x-session-id']).toBe('session-123')
+    } finally {
+      sessionStore.destroy()
+    }
+  })
+
+  it('x-session-id is returned even on validation errors', async () => {
+    const { app, sessionStore } = createTestContext()
+
+    try {
+      const response = await request(app)
+        .post('/v1/chat/completions')
+        .set('Authorization', 'Bearer test-webhook')
+        .set('x-session-id', 'session-123')
+        .send({
+          model: 'botpress',
+          messages: [],
+        })
+
+      expect(response.status).toBe(400)
+      expect(response.headers['x-session-id']).toBe('session-123')
+    } finally {
+      sessionStore.destroy()
+    }
+  })
+
+  it('CORS headers are present', async () => {
+    const { app, sessionStore } = createTestContext()
+
+    try {
+      const response = await request(app)
+        .get('/health')
+
+      expect(response.headers['access-control-allow-origin']).toBe('*')
+      expect(response.headers['access-control-allow-methods']).toBe('GET, POST, OPTIONS')
+      expect(response.headers['access-control-allow-headers']).toBe('Content-Type, Authorization, x-session-id')
+      expect(response.headers['access-control-expose-headers']).toBe('x-session-id')
+    } finally {
+      sessionStore.destroy()
+    }
+  })
+
+  it('OPTIONS request returns 204', async () => {
+    const { app, sessionStore } = createTestContext()
+
+    try {
+      const response = await request(app)
+        .options('/v1/chat/completions')
+
+      expect(response.status).toBe(204)
+      expect(response.text).toBe('')
+    } finally {
+      sessionStore.destroy()
+    }
+  })
+})
