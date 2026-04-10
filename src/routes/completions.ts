@@ -1,15 +1,19 @@
 import { Router } from 'express'
 import type { ChatCompletionRequest, ResolvedAuth, ChatMessage, Session } from '../types'
 import { BotpressService } from '../services/botpress'
-import { extractUserMessage } from '../translators/request'
+import { buildBotpressPayload } from '../translators/request'
 import {
   buildCompletionResponse,
   buildStreamChunkRole,
   buildStreamChunkContent,
   buildStreamChunkDone,
+  buildStreamChunkToolCallDone,
+  buildStreamChunkToolCalls,
+  buildToolCallResponse,
   formatSSEChunk,
   formatSSEDone,
   generateCompletionId,
+  parseToolCalls,
 } from '../translators/response'
 import { createErrorResponse, mapBotpressErrorToStatus } from '../utils/errors'
 
@@ -30,11 +34,44 @@ function validateRequest(body: unknown): { valid: true; data: ChatCompletionRequ
 
   for (let i = 0; i < b.messages.length; i++) {
     const msg = b.messages[i] as Record<string, unknown>
-    if (!msg || typeof msg.role !== 'string' || typeof msg.content !== 'string') {
-      return { valid: false, error: `messages[${i}] must have 'role' (string) and 'content' (string)`, param: 'messages' }
+    if (!msg || typeof msg.role !== 'string') {
+      return { valid: false, error: `messages[${i}] must have 'role' (string)`, param: 'messages' }
     }
-    if (!['system', 'user', 'assistant'].includes(msg.role)) {
-      return { valid: false, error: `messages[${i}].role must be 'system', 'user', or 'assistant'`, param: 'messages' }
+    if (!['system', 'user', 'assistant', 'tool'].includes(msg.role)) {
+      return { valid: false, error: `messages[${i}].role must be 'system', 'user', 'assistant', or 'tool'`, param: 'messages' }
+    }
+
+    if (msg.role === 'tool') {
+      if (typeof msg.content !== 'string' || typeof msg.tool_call_id !== 'string') {
+        return {
+          valid: false,
+          error: `messages[${i}] with role 'tool' must have 'content' (string) and 'tool_call_id' (string)`,
+          param: 'messages',
+        }
+      }
+      continue
+    }
+
+    if (msg.role === 'assistant') {
+      const hasStringContent = typeof msg.content === 'string'
+      const hasToolCalls = Array.isArray(msg.tool_calls)
+
+      if (!hasStringContent && !(msg.content === null && hasToolCalls)) {
+        return {
+          valid: false,
+          error: `messages[${i}] with role 'assistant' must have 'content' (string) or null with 'tool_calls' (array)`,
+          param: 'messages',
+        }
+      }
+      continue
+    }
+
+    if (typeof msg.content !== 'string') {
+      return {
+        valid: false,
+        error: `messages[${i}] with role '${msg.role}' must have 'content' (string)`,
+        param: 'messages',
+      }
     }
   }
 
@@ -47,6 +84,7 @@ function validateRequest(body: unknown): { valid: true; data: ChatCompletionRequ
     data: {
       model: b.model as string,
       messages: b.messages as ChatMessage[],
+      tools: Array.isArray(b.tools) ? (b.tools as ChatCompletionRequest['tools']) : undefined,
       stream: b.stream === true,
       user: typeof b.user === 'string' ? b.user : undefined,
     },
@@ -88,7 +126,7 @@ export function createCompletionsRouter(botpressService: BotpressService): Route
 
     let userText: string
     try {
-      userText = extractUserMessage(body.messages)
+      userText = buildBotpressPayload(body.messages, body.tools)
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'The last message must have role "user"'
       res.status(400).json(createErrorResponse(msg, 'invalid_request_error', 'messages', null))
@@ -106,9 +144,9 @@ export function createCompletionsRouter(botpressService: BotpressService): Route
     }
 
     if (body.stream) {
-      await handleStreamingRequest(res, botpressService, session, auth, userText, body.model)
+      await handleStreamingRequest(res, botpressService, session, auth, userText, body.model, (body.tools?.length ?? 0) > 0)
     } else {
-      await handleNonStreamingRequest(res, botpressService, session, auth, userText, body.model)
+      await handleNonStreamingRequest(res, botpressService, session, auth, userText, body.model, body.tools)
     }
   })
 
@@ -121,12 +159,18 @@ async function handleNonStreamingRequest(
   session: Session,
   auth: ResolvedAuth,
   userText: string,
-  model: string
+  model: string,
+  tools?: ChatCompletionRequest['tools']
 ): Promise<void> {
   try {
     const botResponse = await botpressService.sendAndWaitForResponse(session, userText, auth.webhookId)
-    const response = buildCompletionResponse(botResponse, model, userText)
-    res.json(response)
+    const parsed = tools?.length ? parseToolCalls(botResponse) : null
+    if (parsed) {
+      res.json(buildToolCallResponse(parsed.toolCalls, model, userText))
+      return
+    }
+
+    res.json(buildCompletionResponse(botResponse, model, userText))
   } catch (err) {
     const { status, body } = mapBotpressErrorToStatus(err)
     res.status(status).json(body)
@@ -139,7 +183,8 @@ async function handleStreamingRequest(
   session: Session,
   auth: ResolvedAuth,
   userText: string,
-  model: string
+  model: string,
+  hasTools: boolean
 ): Promise<void> {
   res.setHeader('Content-Type', 'text/event-stream')
   res.setHeader('Cache-Control', 'no-cache')
@@ -157,6 +202,8 @@ async function handleStreamingRequest(
 
   res.write(formatSSEChunk(buildStreamChunkRole(completionId, model, created)))
 
+   const bufferedChunks: string[] = []
+
   try {
     await botpressService.sendAndStreamResponse(
       session,
@@ -164,10 +211,32 @@ async function handleStreamingRequest(
       auth.webhookId,
       (chunkText: string) => {
         if (closed) return
+        if (hasTools) {
+          bufferedChunks.push(chunkText)
+          return
+        }
+
         res.write(formatSSEChunk(buildStreamChunkContent(completionId, model, created, chunkText)))
       },
       () => {
         if (closed) return
+        if (hasTools) {
+          const fullResponse = bufferedChunks.join('')
+          const parsed = parseToolCalls(fullResponse)
+
+          if (parsed) {
+            res.write(formatSSEChunk(buildStreamChunkToolCalls(completionId, model, created, parsed.toolCalls)))
+            res.write(formatSSEChunk(buildStreamChunkToolCallDone(completionId, model, created)))
+            res.write(formatSSEDone())
+            res.end()
+            return
+          }
+
+          for (const chunkText of bufferedChunks) {
+            res.write(formatSSEChunk(buildStreamChunkContent(completionId, model, created, chunkText)))
+          }
+        }
+
         res.write(formatSSEChunk(buildStreamChunkDone(completionId, model, created)))
         res.write(formatSSEDone())
         res.end()

@@ -1,11 +1,52 @@
+export interface ToolFunction {
+  name: string
+  description?: string
+  parameters?: Record<string, unknown>
+}
+
+export interface Tool {
+  type: 'function'
+  function: ToolFunction
+}
+
+export interface ToolCallFunction {
+  name: string
+  arguments: string
+}
+
+export interface ToolCall {
+  id: string
+  type: 'function'
+  function: ToolCallFunction
+}
+
+export interface StreamToolCallDelta {
+  index: number
+  id?: string
+  type?: 'function'
+  function?: {
+    name?: string
+    arguments?: string
+  }
+}
+
+export interface ChunkDelta {
+  role?: 'assistant'
+  content?: string | null
+  tool_calls?: StreamToolCallDelta[]
+}
+
 export interface ChatMessage {
-  role: 'system' | 'user' | 'assistant'
-  content: string
+  role: 'system' | 'user' | 'assistant' | 'tool'
+  content: string | null
+  tool_calls?: ToolCall[]
+  tool_call_id?: string
 }
 
 export interface ChatCompletionRequest {
   model: string
   messages: ChatMessage[]
+  tools?: Tool[]
   stream?: boolean
   temperature?: number
   top_p?: number
@@ -30,7 +71,7 @@ export interface ChatCompletionResponse {
 export interface ChatCompletionChoice {
   index: number
   message: ChatMessage
-  finish_reason: 'stop' | 'length'
+  finish_reason: 'stop' | 'length' | 'tool_calls'
 }
 
 export interface ChatCompletionChunk {
@@ -43,8 +84,8 @@ export interface ChatCompletionChunk {
 
 export interface ChatCompletionChunkChoice {
   index: number
-  delta: Partial<ChatMessage>
-  finish_reason: 'stop' | null
+  delta: ChunkDelta
+  finish_reason: 'stop' | 'tool_calls' | null
 }
 
 export interface Usage {
