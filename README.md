@@ -1,6 +1,6 @@
 # bp-adapter
 
-OpenAI-compatible API adapter for the Botpress Chat API. Drop-in replacement that lets any OpenAI SDK client talk to a Botpress bot — including tool calling.
+OpenAI-compatible API adapter for the Botpress Chat API. Drop-in replacement that lets any OpenAI SDK client talk to a Botpress bot — including tool calling (so you can use opencode or claude code with ADK!).
 
 ## Quick start
 
